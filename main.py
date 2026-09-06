@@ -91,7 +91,6 @@ def save_config():
 
 load_config()
 
-# Sound variables (same as before)
 laser_sound = None
 rocket_sound = None
 shiva_sound = None
