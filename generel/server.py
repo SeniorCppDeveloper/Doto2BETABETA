@@ -148,7 +148,11 @@ def process_message(cid, msg):
                        'hp': clients[target_id]['hp'], 'max_hp': clients[target_id]['max_hp'],
                        'kills': clients[target_id]['kills'], 'deaths': clients[target_id]['deaths']})
         else:
-            send_to(target_id, {'type': 'hp_update', 'hp': clients[target_id]['hp']})
+            broadcast({'type': 'stat_update', 'id': target_id,
+                       'hp': clients[target_id]['hp'],
+                       'max_hp': clients[target_id]['max_hp'],
+                       'kills': clients[target_id]['kills'],
+                       'deaths': clients[target_id]['deaths']})
 
     elif mtype == 'cc':
         target_id = msg.get('target')
