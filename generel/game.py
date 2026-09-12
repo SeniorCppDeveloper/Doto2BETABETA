@@ -19,7 +19,6 @@ font_small = pygame.font.Font(None, 24)
 font_big = pygame.font.Font(None, 72)
 font_title = pygame.font.Font(None, 100)
 
-# ЧБ палитра
 BLACK = (0, 0, 0)
 WHITE = (255, 255, 255)
 DARK_GRAY = (30, 30, 30)
@@ -28,7 +27,6 @@ GRAY = (120, 120, 120)
 LIGHT_GRAY = (180, 180, 180)
 ALMOST_WHITE = (230, 230, 230)
 
-# Псевдонимы (чтобы не переписывать весь код)
 RED = WHITE
 GREEN = ALMOST_WHITE
 BLUE = LIGHT_GRAY
@@ -84,6 +82,13 @@ load_config()
 
 def move_key_name():
     return "ПКМ" if key_bindings['move'] == 3 else pygame.key.name(key_bindings['move']).upper()
+
+
+PVP_DAMAGE = {
+    'Tinker':       {'rocket': 12, 'laser': 20, 'blink': 18, 'shiva': 10},
+    'KOTL':         {'wave': 15, 'blinding': 8, 'dagon': 35, 'hex': 5},
+    'Shadow Fiend': {'raze': 15, 'requiem': 25},
+}
 
 
 class NetworkClient:
@@ -200,7 +205,6 @@ class NetworkClient:
                 if len(self.chat_log) > 6:
                     self.chat_log.pop(0)
             elif t == 'cc':
-                # crowd control от другого игрока
                 pid = msg.get('target')
                 kind = msg.get('kind')
                 duration = msg.get('duration', 200)
@@ -671,7 +675,6 @@ class Mob:
     def chase(self, target_x, target_y):
         now = pygame.time.get_ticks()
         if now < self.fear_until and self.fear_from:
-            # Бежим ОТ источника страха
             dx = self.x - self.fear_from[0]
             dy = self.y - self.fear_from[1]
             dist = math.hypot(dx, dy)
@@ -892,7 +895,6 @@ class Rocket:
         for enemy in enemies[:]:
             if math.hypot(self.x - enemy.x, self.y - enemy.y) < self.radius + enemy.radius:
                 killed = enemy.hit(damage=self.damage)
-                # СТАН 0.2 сек
                 enemy.stun_until = pygame.time.get_ticks() + 200
                 return True, killed, enemy, False
         for boss in bosses[:]:
@@ -1494,7 +1496,6 @@ class Wave:
 
 
 class BlindingLight:
-    """Ульта KOTL — притягивает врагов к центру и сбивает каст"""
     def __init__(self, x, y, enemies, bosses):
         self.x = x
         self.y = y
@@ -1502,12 +1503,12 @@ class BlindingLight:
         self.active = True
         self.start_time = pygame.time.get_ticks()
         self.duration = 500
-        self.pull_duration = 800  # мс притяжения
+        self.pull_duration = 800
+        self.pvp_hit_ids = set()
 
         for target in enemies + bosses:
             dist = math.hypot(target.x - x, target.y - y)
             if dist < self.radius:
-                # Притягиваем к центру
                 dx = x - target.x
                 dy = y - target.y
                 dist2 = math.hypot(dx, dy)
@@ -1518,7 +1519,6 @@ class BlindingLight:
                 target.hit(damage=500)
                 target.blinded = True
                 target.blind_timer = pygame.time.get_ticks() + 3000
-                # Сбить каст: стан на время притяжения
                 target.stun_until = pygame.time.get_ticks() + self.pull_duration
 
     def update(self):
@@ -1562,6 +1562,7 @@ class Dagon:
         self.active = True
         self.damage = 2500
         self.self_heal = 50
+        self.pvp_target = None
 
     def update(self):
         if not self.active:
@@ -1704,6 +1705,10 @@ class KOTL(Character):
                 self.dagon_bolts.append(Dagon(self.x, self.y, nearest, owner=self))
                 self.trigger_cooldown('skill5')
                 return True
+            else:
+                self.dagon_bolts.append(Dagon(self.x, self.y, None, owner=self))
+                self.trigger_cooldown('skill5')
+                return True
         return False
 
     def cast_skill6(self, mouse_pos, enemies, bosses):
@@ -1714,8 +1719,8 @@ class KOTL(Character):
                 nearest.hit(damage=500)
                 nearest.hexed = True
                 nearest.hex_timer = pygame.time.get_ticks() + 3000
-                self.trigger_cooldown('skill6')
-                return True
+            self.trigger_cooldown('skill6')
+            return True
         return False
 
     def draw(self, surf):
@@ -1750,7 +1755,6 @@ class KOTL(Character):
             self.will_o_wisp.draw(surf)
 
 
-# НАЗВАНИЯ СКИЛЛОВ НА АНГЛИЙСКОМ
 SKILL_NAMES = {
     "Tinker": [('skill1', 'Rockets'), ('skill2', 'Laser'), ('skill3', 'Matrix'),
                ('skill4', 'Rearm'), ('skill5', 'Blink'), ('skill6', 'Shiva')],
@@ -2102,6 +2106,11 @@ def multiplayer_game():
         mouse_pos = pygame.mouse.get_pos()
         now = pygame.time.get_ticks()
 
+        with net.lock:
+            players_snapshot = {k: dict(v) for k, v in net.players.items()}
+            my_id = net.my_id
+            chat_log = list(net.chat_log)
+
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 net.disconnect()
@@ -2138,7 +2147,17 @@ def multiplayer_game():
                         elif event.key == key_bindings['skill5']:
                             character.cast_skill5(mouse_pos, [], [])
                         elif event.key == key_bindings['skill6']:
-                            character.cast_skill6(mouse_pos, [], [])
+                            targets = [(pid, p) for pid, p in players_snapshot.items()
+                                       if pid != my_id and p.get('hp', 0) > 0]
+                            if targets and character.is_ready('skill6') and \
+                               pygame.time.get_ticks() >= character.stun_until:
+                                pid, p = min(targets,
+                                             key=lambda t: math.hypot(t[1].get('x', 0) - mouse_pos[0],
+                                                                      t[1].get('y', 0) - mouse_pos[1]))
+                                net.send({'type': 'damage', 'target': pid,
+                                          'damage': PVP_DAMAGE['KOTL']['hex']})
+                                net.send({'type': 'cc', 'target': pid, 'kind': 'stun', 'duration': 3000})
+                                character.trigger_cooldown('skill6')
                     elif char_type == "Shadow Fiend":
                         if event.key == key_bindings['skill1']:
                             character.cast_skill1()
@@ -2160,18 +2179,12 @@ def multiplayer_game():
                     character.move_to(mouse_pos)
                     click_anim.start(mouse_pos[0], mouse_pos[1])
 
-        with net.lock:
-            players_snapshot = {k: dict(v) for k, v in net.players.items()}
-            my_id = net.my_id
-            chat_log = list(net.chat_log)
-
         my_data = players_snapshot.get(my_id, {})
         my_hp = my_data.get('hp', 100)
         my_max_hp = my_data.get('max_hp', 100)
         my_kills = my_data.get('kills', 0)
         my_deaths = my_data.get('deaths', 0)
 
-        # Применяем cc от сервера к себе
         if 'stun_until' in my_data:
             character.stun_until = max(character.stun_until, my_data['stun_until'])
         if 'fear_until' in my_data:
@@ -2180,7 +2193,7 @@ def multiplayer_game():
 
         if my_hp <= 0 and not dead:
             dead = True
-            respawn_timer = 180
+            respawn_timer = 60
         if dead:
             respawn_timer -= 1
             if respawn_timer <= 0:
@@ -2198,18 +2211,30 @@ def multiplayer_game():
                           'angle': character.angle})
                 last_send = now
 
-        # Ракеты Tinker: урон + стан + сбитие каста
         if not dead and char_type == "Tinker":
+            pvp_targets = [(pid, p) for pid, p in players_snapshot.items()
+                           if pid != my_id and p.get('hp', 0) > 0]
+
             for rocket in rockets[:]:
-                rocket.update([], [])
+                if pvp_targets:
+                    pid, tgt = min(pvp_targets,
+                                   key=lambda t: math.hypot(rocket.x - t[1].get('x', 0),
+                                                            rocket.y - t[1].get('y', 0)))
+                    dx = tgt.get('x', 0) - rocket.x
+                    dy = tgt.get('y', 0) - rocket.y
+                    dist = math.hypot(dx, dy)
+                    if dist != 0:
+                        rocket.x += (dx / dist) * rocket.speed
+                        rocket.y += (dy / dist) * rocket.speed
+                else:
+                    rocket.x += math.cos(rocket.angle) * rocket.speed
+                    rocket.y += math.sin(rocket.angle) * rocket.speed
+
                 hit_player = False
-                for pid, p in players_snapshot.items():
-                    if pid == my_id:
-                        continue
-                    if p.get('hp', 0) <= 0:
-                        continue
+                for pid, p in pvp_targets:
                     if math.hypot(rocket.x - p.get('x', 0), rocket.y - p.get('y', 0)) < rocket.radius + 25:
-                        net.send({'type': 'damage', 'target': pid, 'damage': rocket.damage})
+                        net.send({'type': 'damage', 'target': pid,
+                                  'damage': PVP_DAMAGE['Tinker']['rocket']})
                         net.send({'type': 'cc', 'target': pid, 'kind': 'stun', 'duration': 200})
                         hit_player = True
                         break
@@ -2218,7 +2243,6 @@ def multiplayer_game():
                     if rocket in rockets:
                         rockets.remove(rocket)
 
-        # Razes Shadow Fiend
         if not dead and char_type == "Shadow Fiend":
             for raze in character.razes:
                 if not raze.has_hit:
@@ -2229,11 +2253,11 @@ def multiplayer_game():
                             continue
                         if math.hypot(raze.circle_x - p.get('x', 0),
                                       raze.circle_y - p.get('y', 0)) < raze.radius + 25:
-                            net.send({'type': 'damage', 'target': pid, 'damage': raze.damage})
+                            net.send({'type': 'damage', 'target': pid,
+                                      'damage': PVP_DAMAGE['Shadow Fiend']['raze']})
                             raze.has_hit = True
                             break
 
-            # Requiem: страх + сбитие каста
             for soul in character.requiem_souls:
                 if not soul.has_hit:
                     for pid, p in players_snapshot.items():
@@ -2242,14 +2266,14 @@ def multiplayer_game():
                         if p.get('hp', 0) <= 0:
                             continue
                         if math.hypot(soul.x - p.get('x', 0), soul.y - p.get('y', 0)) < soul.radius + 25:
-                            net.send({'type': 'damage', 'target': pid, 'damage': soul.damage})
+                            net.send({'type': 'damage', 'target': pid,
+                                      'damage': PVP_DAMAGE['Shadow Fiend']['requiem']})
                             net.send({'type': 'cc', 'target': pid, 'kind': 'fear',
                                       'duration': 3000,
                                       'from_x': character.x, 'from_y': character.y})
                             soul.has_hit = True
                             break
 
-        # KOTL
         if not dead and char_type == "KOTL":
             for wave in character.waves:
                 for pid, p in players_snapshot.items():
@@ -2257,27 +2281,50 @@ def multiplayer_game():
                         continue
                     if p.get('hp', 0) <= 0:
                         continue
-                    if id(p) in wave.hit_ids:
+                    if pid in wave.hit_ids:
                         continue
                     dx = p.get('x', 0) - wave.x
                     dy = p.get('y', 0) - wave.y
                     along = dx * wave.direction[0] + dy * wave.direction[1]
                     across = dx * wave.perp_x + dy * wave.perp_y
                     if abs(along) < wave.thickness // 2 + 25 and abs(across) < wave.length // 2 + 25:
-                        wave.hit_ids.add(id(p))
-                        net.send({'type': 'damage', 'target': pid, 'damage': wave.damage})
-            # Ульта KOTL (Blinding Light) - притяжение + сбитие каста
+                        wave.hit_ids.add(pid)
+                        net.send({'type': 'damage', 'target': pid,
+                                  'damage': PVP_DAMAGE['KOTL']['wave']})
+
             for light in character.blinding_lights:
                 for pid, p in players_snapshot.items():
-                    if pid == my_id:
+                    if pid == my_id or p.get('hp', 0) <= 0:
                         continue
-                    if p.get('hp', 0) <= 0:
+                    if pid in light.pvp_hit_ids:
                         continue
                     if math.hypot(light.x - p.get('x', 0), light.y - p.get('y', 0)) < light.radius:
-                        net.send({'type': 'damage', 'target': pid, 'damage': 500})
+                        light.pvp_hit_ids.add(pid)
+                        net.send({'type': 'damage', 'target': pid,
+                                  'damage': PVP_DAMAGE['KOTL']['blinding']})
                         net.send({'type': 'cc', 'target': pid, 'kind': 'pull', 'duration': 800})
+
             for bolt in character.dagon_bolts[:]:
-                bolt.update()
+                if bolt.pvp_target is None:
+                    targets = [(pid, p) for pid, p in players_snapshot.items()
+                               if pid != my_id and p.get('hp', 0) > 0]
+                    if targets:
+                        pid, p = min(targets,
+                                     key=lambda t: math.hypot(bolt.x - t[1].get('x', 0),
+                                                              bolt.y - t[1].get('y', 0)))
+                        bolt.pvp_target = (pid, p)
+                if bolt.pvp_target:
+                    pid, p = bolt.pvp_target
+                    dx = p.get('x', 0) - bolt.x
+                    dy = p.get('y', 0) - bolt.y
+                    dist = math.hypot(dx, dy)
+                    if dist > 0:
+                        bolt.x += (dx / dist) * bolt.speed
+                        bolt.y += (dy / dist) * bolt.speed
+                        if dist < bolt.radius + 25:
+                            net.send({'type': 'damage', 'target': pid,
+                                      'damage': PVP_DAMAGE['KOTL']['dagon']})
+                            bolt.active = False
                 if not bolt.active:
                     character.dagon_bolts.remove(bolt)
 
